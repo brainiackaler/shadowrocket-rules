@@ -1,0 +1,52 @@
+name: Publish GitHub Release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Publish GitHub Release
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: github-release-${{ github.ref }}
+      cancel-in-progress: false
+    env:
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Check that each rule set contains rules
+        run: |
+          for file in rules/*.list; do
+            grep -Eq '^[A-Z][A-Z-]*,.+' "$file" || { echo "::error::No rules in $file"; exit 1; }
+          done
+      - name: Publish the verified revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          head=$(gh api "repos/$GH_REPO/git/ref/heads/$GITHUB_REF_NAME" --jq '.object.sha')
+          if [[ "$head" != "$GITHUB_SHA" ]]; then
+            echo "Skipping superseded commit $GITHUB_SHA (branch is at $head)"
+            exit 0
+          fi
+
+          tag="build-${GITHUB_SHA:0:12}"
+          draft=$(gh release view "$tag" --json isDraft --jq '.isDraft' 2>/dev/null || true)
+          if [[ "$draft" == false ]]; then
+            echo "$tag has already been published"
+            exit 0
+          fi
+          if [[ "$draft" != true ]]; then
+            gh release create "$tag" --target "$GITHUB_SHA" --generate-notes --draft
+          fi
+          gh release upload "$tag" rules/*.list --clobber
+          gh release edit "$tag" --draft=false --latest

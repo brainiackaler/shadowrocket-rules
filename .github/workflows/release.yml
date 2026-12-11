@@ -1,6 +1,8 @@
 name: Publish GitHub Release
 
 on:
+  pull_request:
+    branches: [main]
   push:
     branches: [main]
 
@@ -8,10 +10,22 @@ permissions:
   contents: read
 
 jobs:
+  validate:
+    name: Validate rule sets
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: python3 scripts/check_rules.py
+
   release:
     name: Publish GitHub Release
+    needs: validate
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     concurrency:
@@ -24,11 +38,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Check that each rule set contains rules
-        run: |
-          for file in rules/*.list; do
-            grep -Eq '^[A-Z][A-Z-]*,.+' "$file" || { echo "::error::No rules in $file"; exit 1; }
-          done
       - name: Publish the verified revision
         shell: bash
         run: |
@@ -48,5 +57,17 @@ jobs:
           if [[ "$draft" != true ]]; then
             gh release create "$tag" --target "$GITHUB_SHA" --generate-notes --draft
           fi
-          gh release upload "$tag" rules/*.list --clobber
+          files=(rules/*.list)
+          gh release upload "$tag" "${files[@]}" --clobber
+
+          assets=$(gh release view "$tag" --json assets)
+          jq -e --argjson count "${#files[@]}" '
+            [.assets[] | select(.name | endswith(".list"))] | length == $count
+          ' <<< "$assets" >/dev/null || { echo "::error::Unexpected rule set count"; exit 1; }
+          for file in "${files[@]}"; do
+            checksum=$(sha256sum < "$file")
+            jq -e --arg name "${file##*/}" --arg digest "sha256:${checksum%% *}" '
+              any(.assets[]; .name == $name and .state == "uploaded" and .digest == $digest)
+            ' <<< "$assets" >/dev/null || { echo "::error::SHA-256 mismatch for $file"; exit 1; }
+          done
           gh release edit "$tag" --draft=false --latest
